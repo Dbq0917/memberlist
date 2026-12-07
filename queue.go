@@ -24,7 +24,14 @@ type TransmitLimitedQueue struct {
 	// number of retransmissions attempted.
 	RetransmitMult int
 
-	mu    sync.Mutex
+	mu sync.Mutex
+	broadcastQueue
+}
+
+// broadcastQueue owns all of the mutable queue state: the ordered tree, the
+// name index, and the id generator. Keeping them together ensures the tree and
+// index are only ever changed through the same add and delete paths.
+type broadcastQueue struct {
 	tq    *btree.BTree // stores *limitedBroadcast as btree.Item
 	tm    map[string]*limitedBroadcast
 	idGen int64
@@ -70,7 +77,7 @@ func (b *limitedBroadcast) Less(than btree.Item) bool {
 //
 // This method panics if you attempt to mutate the item during traversal.  The
 // underlying btree should also not be mutated during traversal.
-func (q *TransmitLimitedQueue) walkReadOnlyLocked(reverse bool, f func(*limitedBroadcast) bool) {
+func (q *broadcastQueue) walkReadOnlyLocked(reverse bool, f func(*limitedBroadcast) bool) {
 	if q.lenLocked() == 0 {
 		return
 	}
@@ -156,13 +163,25 @@ func (q *TransmitLimitedQueue) QueueBroadcast(b Broadcast) {
 
 // lazyInit initializes internal data structures the first time they are
 // needed.  You must already hold the mutex.
-func (q *TransmitLimitedQueue) lazyInit() {
+func (q *broadcastQueue) lazyInit() {
 	if q.tq == nil {
 		q.tq = btree.New(32)
 	}
 	if q.tm == nil {
 		q.tm = make(map[string]*limitedBroadcast)
 	}
+}
+
+// nextID returns the next queue-wide unique id. You must already hold the
+// mutex.
+func (q *broadcastQueue) nextID() int64 {
+	if q.idGen == math.MaxInt64 {
+		// it's super duper unlikely to wrap around within the retransmit limit
+		q.idGen = 1
+	} else {
+		q.idGen++
+	}
+	return q.idGen
 }
 
 // queueBroadcast is like QueueBroadcast but you can use a nonzero value for
@@ -174,13 +193,7 @@ func (q *TransmitLimitedQueue) queueBroadcast(b Broadcast, initialTransmits int)
 
 	q.lazyInit()
 
-	if q.idGen == math.MaxInt64 {
-		// it's super duper unlikely to wrap around within the retransmit limit
-		q.idGen = 1
-	} else {
-		q.idGen++
-	}
-	id := q.idGen
+	id := q.nextID()
 
 	lb := &limitedBroadcast{
 		transmits: initialTransmits,
@@ -232,13 +245,15 @@ func (q *TransmitLimitedQueue) queueBroadcast(b Broadcast, initialTransmits int)
 
 // deleteItem removes the given item from the overall datastructure. You
 // must already hold the mutex.
-func (q *TransmitLimitedQueue) deleteItem(cur *limitedBroadcast) {
-	_ = q.tq.Delete(cur)
-	if cur.name != "" {
+func (q *broadcastQueue) deleteItem(cur *limitedBroadcast) {
+	if q.tq != nil {
+		_ = q.tq.Delete(cur)
+	}
+	if cur.name != "" && q.tm[cur.name] == cur {
 		delete(q.tm, cur.name)
 	}
 
-	if q.tq.Len() == 0 {
+	if q.lenLocked() == 0 {
 		// At idle there's no reason to let the id generator keep going
 		// indefinitely.
 		q.idGen = 0
@@ -247,7 +262,7 @@ func (q *TransmitLimitedQueue) deleteItem(cur *limitedBroadcast) {
 
 // addItem adds the given item into the overall datastructure. You must already
 // hold the mutex.
-func (q *TransmitLimitedQueue) addItem(cur *limitedBroadcast) {
+func (q *broadcastQueue) addItem(cur *limitedBroadcast) {
 	_ = q.tq.ReplaceOrInsert(cur)
 	if cur.name != "" {
 		q.tm[cur.name] = cur
@@ -257,7 +272,7 @@ func (q *TransmitLimitedQueue) addItem(cur *limitedBroadcast) {
 // getTransmitRange returns a pair of min/max values for transmit values
 // represented by the current queue contents. Both values represent actual
 // transmit values on the interval [0, len). You must already hold the mutex.
-func (q *TransmitLimitedQueue) getTransmitRange() (minTransmit, maxTransmit int) {
+func (q *broadcastQueue) getTransmitRange() (minTransmit, maxTransmit int) {
 	if q.lenLocked() == 0 {
 		return 0, 0
 	}
@@ -370,11 +385,31 @@ func (q *TransmitLimitedQueue) NumQueued() int {
 
 // lenLocked returns the length of the overall queue datastructure. You must
 // hold the mutex.
-func (q *TransmitLimitedQueue) lenLocked() int {
+func (q *broadcastQueue) lenLocked() int {
 	if q.tq == nil {
 		return 0
 	}
 	return q.tq.Len()
+}
+
+// maxItem returns the oldest item in the queue, or nil if the queue is empty.
+// You must already hold the mutex.
+func (q *broadcastQueue) maxItem() *limitedBroadcast {
+	if q.lenLocked() == 0 {
+		return nil
+	}
+	item := q.tq.Max()
+	if item == nil {
+		return nil
+	}
+	return item.(*limitedBroadcast)
+}
+
+// reset drops all queue state. You must already hold the mutex.
+func (q *broadcastQueue) reset() {
+	q.tq = nil
+	q.tm = nil
+	q.idGen = 0
 }
 
 // Reset clears all the queued messages. Should only be used for tests.
@@ -387,9 +422,7 @@ func (q *TransmitLimitedQueue) Reset() {
 		return true
 	})
 
-	q.tq = nil
-	q.tm = nil
-	q.idGen = 0
+	q.reset()
 }
 
 // Prune will retain the maxRetain latest messages, and the rest
@@ -398,13 +431,16 @@ func (q *TransmitLimitedQueue) Prune(maxRetain int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	// Do nothing if queue size is less than the limit
-	for q.tq.Len() > maxRetain {
-		item := q.tq.Max()
-		if item == nil {
+	// Do nothing if the queue hasn't been initialized or is already empty.
+	if q.lenLocked() == 0 {
+		return
+	}
+
+	for q.lenLocked() > maxRetain {
+		cur := q.maxItem()
+		if cur == nil {
 			break
 		}
-		cur := item.(*limitedBroadcast)
 		cur.b.Finished()
 		q.deleteItem(cur)
 	}
